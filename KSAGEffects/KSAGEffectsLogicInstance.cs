@@ -16,6 +16,7 @@ namespace KSAGEffects
         private long _lastUpdateTickCount;
 
         public string KittenId { get; private set; }
+        internal string? VesselId { get; private set; }
         public long LastUpdateTickCount => Interlocked.Read(ref _lastUpdateTickCount);
         public bool IsUpdateRecent =>
             LastUpdateTickCount != 0 && Environment.TickCount64 - LastUpdateTickCount <= 5000;
@@ -25,6 +26,9 @@ namespace KSAGEffects
             get => enabled;
             set => enabled = value;
         }
+        public bool PhysiologyEnabled => Enabled && KSAGEffects.ArePhysiologicalEffectsEnabled(VesselId);
+        public bool VisualEffectsEnabled => Enabled;
+        internal void SetVesselId(string vesselId) => VesselId = vesselId;
 
         private double _pendingDt;
         private double _pendingGxDt;
@@ -39,8 +43,15 @@ namespace KSAGEffects
         private double _smoothGz;
         private bool _hasSmoothingState;
 
-        internal void AddPendingInput(double dt, double gx, double gy, double gz, bool smoothInputs = false)
+        internal void AddPendingInput(double dt, double gx, double gy, double gz, string vesselId, bool smoothInputs = false)
         {
+            VesselId = vesselId;
+            if (!PhysiologyEnabled)
+            {
+                ClearPendingInput();
+                return;
+            }
+
             if (smoothInputs)
             {
                 if (_hasSmoothingState)
@@ -71,12 +82,9 @@ namespace KSAGEffects
 
         internal bool TryTakePending(out double dt, out double gx, out double gy, out double gz)
         {
-            if (_pendingDt <= 0 || !Enabled)
+            if (_pendingDt <= 0 || !PhysiologyEnabled)
             {
-                _pendingDt = 0;
-                _pendingGxDt = 0;
-                _pendingGyDt = 0;
-                _pendingGzDt = 0;
+                ClearPendingInput();
                 dt = gx = gy = gz = 0;
                 return false;
             }
@@ -92,11 +100,19 @@ namespace KSAGEffects
             return true;
         }
 
+        private void ClearPendingInput()
+        {
+            _pendingDt = 0;
+            _pendingGxDt = 0;
+            _pendingGyDt = 0;
+            _pendingGzDt = 0;
+        }
+
         public override void Update(double deltaTime, double currentGx, double currentGy, double currentGz)
         {
             lock (_stateLock)
             {
-                if (!Enabled) return;
+                if (!PhysiologyEnabled) return;
                 base.Update(deltaTime, currentGx, currentGy, currentGz);
                 Interlocked.Exchange(ref _lastUpdateTickCount, Environment.TickCount64);
             }

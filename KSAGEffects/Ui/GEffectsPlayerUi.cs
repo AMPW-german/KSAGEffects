@@ -17,6 +17,9 @@ internal sealed class GEffectsPlayerUi
     private readonly Dictionary<string, bool> _crewDetailWindows = new();
 
     private KSAGEffectsLogicInstance? _instance;
+    private Vehicle? _selectedVehicle;
+    private string? _controlledVehicleId;
+    private IReadOnlyList<Vehicle> _vehicles = [];
     private string _crewStatusMessage = string.Empty;
     private IReadOnlyList<KSAGEffectsLogicInstance> _crew = [];
 
@@ -28,12 +31,50 @@ internal sealed class GEffectsPlayerUi
     internal void Draw(
         KSAGEffectsLogicInstance? instance,
         string crewStatusMessage,
-        IReadOnlyList<KSAGEffectsLogicInstance> crew)
+        IReadOnlyList<KSAGEffectsLogicInstance> crew,
+        IReadOnlyList<Vehicle> vehicles,
+        Vehicle? controlledVehicle)
     {
-        _instance = instance;
-        _crewStatusMessage = crewStatusMessage;
-        _crew = crew;
-        DrawCrewDetailWindows(crew);
+        _vehicles = vehicles;
+        bool controlledVehicleChanged = _controlledVehicleId != controlledVehicle?.Id;
+        _controlledVehicleId = controlledVehicle?.Id;
+        Vehicle? selectedVehicle = _selectedVehicle == null
+            ? null
+            : vehicles.FirstOrDefault(vehicle => vehicle.Id == _selectedVehicle.Id);
+        if (controlledVehicleChanged || selectedVehicle == null)
+            _selectedVehicle = controlledVehicle ?? vehicles.FirstOrDefault();
+        else
+            _selectedVehicle = selectedVehicle;
+
+        if (_selectedVehicle != null && _selectedVehicle.Id == _controlledVehicleId)
+        {
+            _instance = instance;
+            _crew = crew;
+            _crewStatusMessage = crewStatusMessage;
+        }
+        else if (_selectedVehicle != null)
+        {
+            List<KSAGEffectsLogicInstance> selectedCrew = KSAGEffects.GetVehicleInstances(_selectedVehicle);
+            if (_selectedVehicle is KittenEva)
+            {
+                KSAGEffectsLogicInstance evaInstance = KSAGEffects.GetLogicInstance(_selectedVehicle.Id);
+                evaInstance.SetVesselId(_selectedVehicle.Id);
+                selectedCrew.Add(evaInstance);
+            }
+            _crew = selectedCrew;
+            _instance = selectedCrew.Count == 0
+                ? null
+                : selectedCrew.MaxBy(member => member.ConsciousnessLevel);
+            _crewStatusMessage = $"Viewing stats for {_selectedVehicle.Id}; this vessel is not controlled.";
+        }
+        else
+        {
+            _instance = null;
+            _crew = [];
+            _crewStatusMessage = crewStatusMessage;
+        }
+
+        DrawCrewDetailWindows(_crew);
     }
 
     // Canvas sizes in screen UV fractions. The collapsed width shows only the status pane;
@@ -138,6 +179,9 @@ internal sealed class GEffectsPlayerUi
 
     private void DrawStatusPane(GEffectsCanvas canvas, KSAGEffectsLogicInstance? instance, string crewStatusMessage)
     {
+        if (_expanded)
+            DrawVehicleSelector();
+
         ConsoleWidgets.RegionHeader("CREW CONTROL");
         ImGui.TextWrapped(Fmt(crewStatusMessage));
 
@@ -157,6 +201,7 @@ internal sealed class GEffectsPlayerUi
 
         if (_expanded)
         {
+            DrawEffectSettings();
             if (ConsoleWidgets.Button("Hide details"))
             {
                 _expanded = false;
@@ -168,6 +213,57 @@ internal sealed class GEffectsPlayerUi
             _expanded = true;
             canvas.SetSizeUv(_crewPanelOpen ? SizeUvXExpanded : SizeUvXCollapsed, SizeUvYDetails);
         }
+    }
+
+    private void DrawVehicleSelector()
+    {
+        ConsoleWidgets.Rule();
+        ConsoleWidgets.RegionHeader("VIEW VESSEL");
+        ConsoleWidgets.Readout("Selected", _selectedVehicle?.Id ?? "Unavailable");
+        if (_vehicles.Count <= 1)
+            return;
+
+        int selectedIndex = 0;
+        for (int i = 0; i < _vehicles.Count; i++)
+        {
+            if (_vehicles[i].Id == _selectedVehicle?.Id)
+            {
+                selectedIndex = i;
+                break;
+            }
+        }
+        ImGui.PushID("GEffectsVehicleSelector");
+        if (ConsoleWidgets.Button("< Previous"))
+            _selectedVehicle = _vehicles[(selectedIndex - 1 + _vehicles.Count) % _vehicles.Count];
+        ImGui.SameLine();
+        if (ConsoleWidgets.Button("Next >"))
+            _selectedVehicle = _vehicles[(selectedIndex + 1 + _vehicles.Count) % _vehicles.Count];
+        ImGui.PopID();
+    }
+
+    private void DrawEffectSettings()
+    {
+        ConsoleWidgets.Rule();
+        ConsoleWidgets.RegionHeader("EFFECT SETTINGS");
+        if (ConsoleWidgets.Button($"Global visual effects: {(KSAGEffects.GlobalVisualEffectsEnabled ? "On" : "Off")}"))
+            KSAGEffects.GlobalVisualEffectsEnabled = !KSAGEffects.GlobalVisualEffectsEnabled;
+        if (ConsoleWidgets.Button($"Global physiological effects: {(KSAGEffects.GlobalPhysiologicalEffectsEnabled ? "On" : "Off")}"))
+            KSAGEffects.GlobalPhysiologicalEffectsEnabled = !KSAGEffects.GlobalPhysiologicalEffectsEnabled;
+
+        if (_selectedVehicle == null)
+        {
+            ImGui.TextDisabled("Select a vessel to change vessel-specific effects.");
+            return;
+        }
+
+        ImGui.TextDisabled($"Vessel: {_selectedVehicle.Id}");
+        bool vesselVisualEnabled = KSAGEffects.IsVesselVisualEffectsEnabled(_selectedVehicle.Id);
+        if (ConsoleWidgets.Button($"This vessel's visual effects: {(vesselVisualEnabled ? "On" : "Off")}"))
+            KSAGEffects.SetVesselVisualEffectsEnabled(_selectedVehicle.Id, !vesselVisualEnabled);
+
+        bool vesselPhysiologyEnabled = KSAGEffects.IsVesselPhysiologicalEffectsEnabled(_selectedVehicle.Id);
+        if (ConsoleWidgets.Button($"This vessel's physiological effects: {(vesselPhysiologyEnabled ? "On" : "Off")}"))
+            KSAGEffects.SetVesselPhysiologicalEffectsEnabled(_selectedVehicle.Id, !vesselPhysiologyEnabled);
     }
 
     private void DrawCrewRoster(IReadOnlyList<KSAGEffectsLogicInstance> crew, KSAGEffectsLogicInstance? primary)
@@ -196,7 +292,7 @@ internal sealed class GEffectsPlayerUi
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextColored(ConsoleStyle.Danger, "unconscious");
             }
-            if (!member.Enabled)
+            if (!member.PhysiologyEnabled)
             {
                 ImGui.SameLine();
                 ImGui.AlignTextToFramePadding();
@@ -256,7 +352,7 @@ internal sealed class GEffectsPlayerUi
         ConsoleWidgets.Rule();
         ConsoleWidgets.Readout("Crew member", instance.KittenId);
         ConsoleWidgets.Readout("Current G load", $"{ResultantLoad(instance):F2} G");
-        ConsoleWidgets.Readout("G-effects", instance.Enabled ? "Active" : "Disabled");
+        ConsoleWidgets.Readout("G-effects", instance.PhysiologyEnabled ? "Active" : "Disabled");
         DrawStatusBar("Consciousness", instance.ConsciousnessLevel);
         DrawStatusBar("Perfusion", instance.PhysModel.PerfusionLevel);
         DrawStatusBar("Brain oxygen", instance.BrainO2);
@@ -277,7 +373,7 @@ internal sealed class GEffectsPlayerUi
         ConsoleWidgets.Readout("Blur", Fmt($"{instance.VisualBlurLevel:P0}"));
         ConsoleWidgets.Readout("Film grain", Fmt($"{instance.VisualFilmGrainLevel:P0}"));
         ConsoleWidgets.Rule();
-        ConsoleWidgets.Readout("Simulation", instance.Enabled ? "Active" : "Paused (effects disabled)");
+        ConsoleWidgets.Readout("Simulation", instance.PhysiologyEnabled ? "Active" : "Paused (effects disabled)");
         ConsoleWidgets.Readout("Consciousness", instance.IsUnconscious ? "Unconscious" : "Conscious");
     }
 

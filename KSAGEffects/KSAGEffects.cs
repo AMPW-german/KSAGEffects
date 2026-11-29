@@ -21,6 +21,7 @@ namespace KSAGEffects
     {
         private readonly IModMenuService _modMenu;
         private readonly GEffectsPlayerUi _playerUi = new();
+        private readonly List<Vehicle> _availableVehicles = new();
         private GEffectsCanvas? _canvas;
         private Mod? _mod;
         private readonly GEffectsDebugUi _debugUi = new();
@@ -42,6 +43,53 @@ namespace KSAGEffects
         // Vehicle IDs must be unique I think
         public static ConditionalWeakTable<string, KSAGEffectsLogicInstance> GEffectsInstances => KSAGEffectsLogicInstance.NamedInstances;
         public static KSAGEffectsLogicInstance GetLogicInstance(string kittenId) => KSAGEffectsLogicInstance.NamedInstances.GetOrAdd(kittenId, v => new KSAGEffectsLogicInstance(kittenId));
+        private static readonly ConcurrentDictionary<string, byte> VesselsWithoutVisualEffects = new(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, byte> VesselsWithoutPhysiologicalEffects = new(StringComparer.Ordinal);
+        private static volatile bool _globalVisualEffectsEnabled = true;
+        private static volatile bool _globalPhysiologicalEffectsEnabled = true;
+
+        public static bool GlobalVisualEffectsEnabled
+        {
+            get => _globalVisualEffectsEnabled;
+            set => _globalVisualEffectsEnabled = value;
+        }
+
+        public static bool GlobalPhysiologicalEffectsEnabled
+        {
+            get => _globalPhysiologicalEffectsEnabled;
+            set => _globalPhysiologicalEffectsEnabled = value;
+        }
+
+        public static bool IsVesselVisualEffectsEnabled(string vehicleId) =>
+            !VesselsWithoutVisualEffects.ContainsKey(vehicleId);
+
+        public static bool IsVesselPhysiologicalEffectsEnabled(string vehicleId) =>
+            !VesselsWithoutPhysiologicalEffects.ContainsKey(vehicleId);
+
+        public static bool AreVisualEffectsEnabled(string? vehicleId) =>
+            GlobalVisualEffectsEnabled &&
+            (vehicleId == null || IsVesselVisualEffectsEnabled(vehicleId));
+
+        public static bool ArePhysiologicalEffectsEnabled(string? vehicleId) =>
+            GlobalPhysiologicalEffectsEnabled &&
+            (vehicleId == null || IsVesselPhysiologicalEffectsEnabled(vehicleId));
+
+        public static void SetVesselVisualEffectsEnabled(string vehicleId, bool enabled)
+        {
+            if (enabled)
+                VesselsWithoutVisualEffects.TryRemove(vehicleId, out _);
+            else
+                VesselsWithoutVisualEffects.TryAdd(vehicleId, 0);
+        }
+
+        public static void SetVesselPhysiologicalEffectsEnabled(string vehicleId, bool enabled)
+        {
+            if (enabled)
+                VesselsWithoutPhysiologicalEffects.TryRemove(vehicleId, out _);
+            else
+                VesselsWithoutPhysiologicalEffects.TryAdd(vehicleId, 0);
+        }
+
         public static List<KSAGEffectsLogicInstance> GetVehicleInstances(Vehicle vehicle)
         {
             ReadOnlySpan<IVASeat> crewSeats = vehicle.Crew;
@@ -54,7 +102,9 @@ namespace KSAGEffects
                     KittenRosterEntryData? kittenRosterEntryData = Universe.KittenRoster.Find(iVASeat.AssignedKittenHash);
                     if (kittenRosterEntryData != null && !kittenRosterEntryData.Kia && kittenRosterEntryData.AssignedToVehicle)
                     {
-                        instances.Add(GetLogicInstance(kittenRosterEntryData.Name));
+                        KSAGEffectsLogicInstance instance = GetLogicInstance(kittenRosterEntryData.Name);
+                        instance.SetVesselId(vehicle.Id);
+                        instances.Add(instance);
                     }
                 }
             }
@@ -221,6 +271,7 @@ namespace KSAGEffects
         private static readonly List<KSAGEffectsLogicInstance> _touchedInstances = new(capacity: 64);
         private static bool _probeCoreAlertActive;
         private const float ProbeCoreHintScale = 0.25f;
+        private const double ProbeCoreActivationConsciousnessThreshold = 0.5;
 #if DEBUG
         private static int _virtualInstanceCount;
         private static string? _virtualSyncedId;
@@ -266,9 +317,9 @@ namespace KSAGEffects
                     if (vehicle is KittenEva)
                     {
                         KSAGEffectsLogicInstance instance = GetLogicInstance(vehicle.Id);
-                        instance.AddPendingInput(dt, g.X, g.Y, g.Z, smoothInputs: true);
+                        instance.AddPendingInput(dt, g.X, g.Y, g.Z, vehicle.Id, smoothInputs: true);
                         _touchedInstances.Add(instance);
-                        if (instance.IsDead)
+                        if (instance.PhysiologyEnabled && instance.IsDead)
                         {
                             KittenRosterEntryData? entry = Universe.KittenRoster.Find(vehicle.Id);
                             if (entry != null)
@@ -301,9 +352,9 @@ namespace KSAGEffects
                                 double gy = double3.Dot(g, right);
                                 double gz = double3.Dot(g, -up); // feetward is opposite seat-up
                                 KSAGEffectsLogicInstance instance = GetLogicInstance(kittenRosterEntryData.Name);
-                                instance.AddPendingInput(dt, gx, gy, gz);
+                                instance.AddPendingInput(dt, gx, gy, gz, vehicle.Id);
                                 _touchedInstances.Add(instance);
-                                if (instance.IsDead)
+                                if (instance.PhysiologyEnabled && instance.IsDead)
                                 {
                                     _pendingKittenDeaths.Add(new PendingKittenDeath { Vehicle = vehicle, Seat = iVASeat, Entry = kittenRosterEntryData });
                                 }
@@ -316,7 +367,7 @@ namespace KSAGEffects
                         for (int i = 0; i < _virtualInstanceCount; i++)
                         {
                             KSAGEffectsLogicInstance instance = GetLogicInstance(_virtualKeyPool[i]);
-                            instance.AddPendingInput(dt, g.X, g.Y, g.Z);
+                            instance.AddPendingInput(dt, g.X, g.Y, g.Z, vehicle.Id);
                             _touchedInstances.Add(instance);
                         }
                     }
@@ -438,6 +489,66 @@ namespace KSAGEffects
             AllUnconscious
         }
 
+        private static bool AreAllCrewBelowConsciousnessThreshold(Vehicle vehicle)
+        {
+            bool anyCrew = false;
+            ReadOnlySpan<IVASeat> crew = vehicle.Crew;
+            for (int i = 0; i < crew.Length; i++)
+            {
+                IVASeat seat = crew[i];
+                if (seat.AssignedKittenHash == KeyHash.Zero) continue;
+                KittenRosterEntryData? entry = Universe.KittenRoster.Find(seat.AssignedKittenHash);
+                if (entry == null || entry.Kia || !entry.AssignedToVehicle) continue;
+
+                anyCrew = true;
+                if (!GEffectsInstances.TryGetValue(entry.Name, out KSAGEffectsLogicInstance? instance) ||
+                    !instance.Enabled ||
+                    !ArePhysiologicalEffectsEnabled(vehicle.Id) ||
+                    instance.ConsciousnessLevel >= ProbeCoreActivationConsciousnessThreshold)
+                {
+                    return false;
+                }
+            }
+            return anyCrew;
+        }
+
+        private static void EnableAutoProbeCore(Vehicle vehicle, ref ProbeCorePower probe)
+        {
+            if (probe == ProbeCorePower.Powered) return;
+
+            PartTree parts = vehicle.Parts;
+            parts.EnsureHabitatZones();
+            Span<Control> controls = parts.Modules.Get<Control>();
+            for (int i = 0; i < controls.Length; i++)
+            {
+                Control control = controls[i];
+                if (HabitatZone.FindZone(parts, control.Parent) != null) continue;
+
+                Span<PowerConsumer> consumers = control.Parent.Modules.Get<PowerConsumer>();
+                for (int j = 0; j < consumers.Length; j++)
+                {
+                    PowerConsumer consumer = consumers[j];
+                    if (!consumer.PowerSwitch) continue;
+                    if (consumer.Mode == PowerSwitchMode.Auto &&
+                        consumer.Hold == PowerHold.AutoStandby)
+                    {
+                        consumer.Hold = PowerHold.None;
+                        if (!consumer.HasPower(parts))
+                        {
+                            consumer.Hold = PowerHold.AutoStandby;
+                            if ((byte)probe < (byte)ProbeCorePower.Unpowered)
+                                probe = ProbeCorePower.Unpowered;
+                            break;
+                        }
+
+                        probe = ProbeCorePower.Powered;
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+
         // Returns Able as soon as one living crew member can still fly
         // (conscious, effects disabled, or without a G-effects instance).
         private static CrewGState EvaluateCrewGState(Vehicle vehicle)
@@ -453,7 +564,9 @@ namespace KSAGEffects
 
                 anyCrew = true;
                 if (!GEffectsInstances.TryGetValue(entry.Name, out KSAGEffectsLogicInstance? instance) ||
-                    !instance.Enabled || !instance.IsUnconscious)
+                    !instance.Enabled ||
+                    !ArePhysiologicalEffectsEnabled(vehicle.Id) ||
+                    !instance.IsUnconscious)
                 {
                     return CrewGState.Able;
                 }
@@ -461,20 +574,25 @@ namespace KSAGEffects
             return anyCrew ? CrewGState.AllUnconscious : CrewGState.NoCrew;
         }
 
-        // A vehicle is uncontrollable when every living crew member is G-unconscious,
-        // unless a powered probe core takes over — mirroring the game's own
-        // incapacitation rule. The game resolves control state in
-        // Vehicle.ScanControls/ComputeControl: command-pod crew feed
-        // CommandPodCrew and probe cores feed ProbeCorePower. G-unconsciousness is
-        // an additional incapacitation cause, so downgrade pod Able ->
-        // Incapacitated and let the game's probe-core power model decide.
+        // Once every living crew member is below the probe activation threshold,
+        // release an Auto probe core from standby while leaving its mode unchanged.
+        // Vehicle.ScanControls/ComputeControl resolves command-pod crew through
+        // CommandPodCrew and probe cores through ProbeCorePower.
         // This plugs into the game's ControlsLockout path (OnKey rejection,
         // flight computer gating, "out of control" alert).
         [HarmonyPatch(typeof(Vehicle), "ScanControls"), HarmonyPostfix]
-        public static void Vehicle_ScanControls_Postfix(Vehicle __instance, ref CommandPodCrew pod)
+        public static void Vehicle_ScanControls_Postfix(
+            Vehicle __instance,
+            ref CommandPodCrew pod,
+            ref ProbeCorePower __result)
         {
-            if (pod == CommandPodCrew.Able && EvaluateCrewGState(__instance) == CrewGState.AllUnconscious)
+            if (OverrideIsControllableRef() ||
+                !AreAllCrewBelowConsciousnessThreshold(__instance))
+                return;
+
+            if (pod == CommandPodCrew.Able)
                 pod = CommandPodCrew.Incapacitated;
+            EnableAutoProbeCore(__instance, ref __result);
         }
 
         public static double StandardGravity => KSA.Constants.STANDARD_GRAVITY;
@@ -487,17 +605,17 @@ namespace KSAGEffects
         {
             EnsureCanvas();
             Vehicle? activeVehicle = Program.ControlledVehicle;
-            bool probeCoreMode = false;
             CrewGState crewGState = activeVehicle == null ? CrewGState.NoCrew : EvaluateCrewGState(activeVehicle);
-            if (activeVehicle != null &&
-                crewGState == CrewGState.AllUnconscious &&
+            bool crewBelowProbeThreshold = activeVehicle != null &&
+                AreAllCrewBelowConsciousnessThreshold(activeVehicle);
+            bool probeCoreMode = crewBelowProbeThreshold &&
                 !OverrideIsControllableRef() &&
-                activeVehicle.IsControllable)
+                activeVehicle!.IsControllable;
+            if (probeCoreMode && activeVehicle != null)
             {
-                probeCoreMode = true;
                 if (!_probeCoreAlertActive)
                 {
-                    TimedAlert.CreateWarning(activeVehicle.Id + ": all crew unconscious, probe core engaged", 10.0);
+                    TimedAlert.CreateWarning(activeVehicle.Id + ": crew consciousness below 0.5, probe core engaged", 10.0);
                 }
             }
             _probeCoreAlertActive = probeCoreMode;
@@ -524,29 +642,41 @@ namespace KSAGEffects
                 ? []
                 : GetVehicleInstances(activeVehicle);
             if (activeVehicle is KittenEva)
-                crewInstances.Add(GetLogicInstance(activeVehicle.Id));
+            {
+                KSAGEffectsLogicInstance evaInstance = GetLogicInstance(activeVehicle.Id);
+                evaInstance.SetVesselId(activeVehicle.Id);
+                crewInstances.Add(evaInstance);
+            }
             KSAGEffectsLogicInstance? instance = crewInstances.Count == 0 ? null
-                : crewGState == CrewGState.AllUnconscious
+                : probeCoreMode || crewGState == CrewGState.AllUnconscious
                     ? crewInstances.MinBy(item => item.ConsciousnessLevel)
                     : crewInstances.MaxBy(item => item.ConsciousnessLevel);
 
-            UpdateBlur(instance, probeCoreMode);
-            UpdateVisualEffects(instance, probeCoreMode);
+            UpdateBlur(instance, probeCoreMode, activeVehicle?.Id);
+            UpdateVisualEffects(instance, probeCoreMode, activeVehicle?.Id);
 
             string crewStatus = activeVehicle switch
             {
                 null => "No controlled vessel; current G-force status is unavailable.",
                 KittenEva => "EVA crew member; showing their current G-force response.",
-                _ when probeCoreMode => "All assigned crew are G-unconscious; the probe core is controlling the vessel.",
+                _ when probeCoreMode => "Crew consciousness is below 0.5; the probe core is controlling the vessel.",
+                _ when crewBelowProbeThreshold && activeVehicle?.IsControllable != true => "Crew consciousness is below 0.5; vessel control is unavailable.",
                 _ when crewGState == CrewGState.NoCrew => "No living crew are assigned; crew G-effects cannot be assessed.",
                 _ when crewGState == CrewGState.AllUnconscious => "All assigned crew are G-unconscious; vessel control is unavailable.",
                 _ => "Vessel control is available; at least one crew member can still fly."
             };
-            _playerUi.Draw(instance, crewStatus, crewInstances);
+            _availableVehicles.Clear();
+            if (Universe.CurrentSystem is { } currentSystem)
+                foreach (Vehicle vehicle in currentSystem.All.OfType<Vehicle>())
+                    _availableVehicles.Add(vehicle);
+            if (activeVehicle != null && _availableVehicles.All(vehicle => vehicle.Id != activeVehicle.Id))
+                _availableVehicles.Add(activeVehicle);
+            _availableVehicles.Sort((left, right) => StringComparer.Ordinal.Compare(left.Id, right.Id));
+            _playerUi.Draw(instance, crewStatus, crewInstances, _availableVehicles, activeVehicle);
             _debugUi.Draw();
         }
 
-        private static unsafe void UpdateBlur(KSAGEffectsLogicInstance? instance, bool probeCoreMode)
+        private static unsafe void UpdateBlur(KSAGEffectsLogicInstance? instance, bool probeCoreMode, string? vehicleId)
         {
             if (GEffectsBlurPushConstantsBuffer.LookupSpan == null) return;
             Span<GEffectsBlurPushConstantsBuffer> dataHorizontal = GEffectsBlurPushConstantsBuffer.LookupSpan(GaussianBlurHorizontalHash);
@@ -554,7 +684,8 @@ namespace KSAGEffects
             Span<GEffectsBlurPushConstantsBuffer> dataVertical = GEffectsBlurPushConstantsBuffer.LookupSpan(GaussianBlurVerticalHash);
             ref GEffectsBlurPushConstantsBuffer blurVertical = ref dataVertical[0];
             Span<double> weights = stackalloc double[GaussianBlurMaxRadius + 1];
-            float radius = instance is { Enabled: true } && !probeCoreMode
+            float radius = instance is { VisualEffectsEnabled: true } &&
+                AreVisualEffectsEnabled(vehicleId) && !probeCoreMode
                 ? GaussianBlurMaxRadius * (float)instance.VisualBlurLevel
                 : 0.0f;
             CalculateGaussianWeights(radius, weights, out int shaderRadius);
@@ -572,11 +703,11 @@ namespace KSAGEffects
             }
         }
 
-        private static void UpdateVisualEffects(KSAGEffectsLogicInstance? instance, bool probeCoreMode)
+        private static void UpdateVisualEffects(KSAGEffectsLogicInstance? instance, bool probeCoreMode, string? vehicleId)
         {
             if (GEffectBuffer.LookupSpan == null) return;
             Span<GEffectBuffer> data = GEffectBuffer.LookupSpan(GEffectBufferHash);
-            if (instance is not { Enabled: true })
+            if (instance is not { VisualEffectsEnabled: true } || !AreVisualEffectsEnabled(vehicleId))
             {
                 data[0].GrayScaleLevel = 0.0f;
                 data[0].TunnelVisionLevel = 0.0f;
@@ -588,11 +719,11 @@ namespace KSAGEffects
 
             if (probeCoreMode)
             {
-                data[0].GrayScaleLevel = 0.0f;
+                data[0].GrayScaleLevel = (float)(instance.VisualGrayscaleLevel * ProbeCoreHintScale);
                 data[0].TunnelVisionLevel = (float)(instance.VisualTunnelVisionLevel * ProbeCoreHintScale);
                 data[0].RedoutLevel = (float)(instance.VisualRedoutLevel * ProbeCoreHintScale);
-                data[0].FilmGrainLevel = 0.0f;
-                data[0].LoCLevel = 0.0f;
+                data[0].FilmGrainLevel = (float)(instance.VisualFilmGrainLevel * ProbeCoreHintScale);
+                data[0].LoCLevel = (float)(instance.VisualLoCLevel * ProbeCoreHintScale);
                 return;
             }
 
