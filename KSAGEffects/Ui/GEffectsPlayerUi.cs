@@ -79,10 +79,11 @@ internal sealed class GEffectsPlayerUi
 
     // Canvas sizes in screen UV fractions. The collapsed width shows only the status pane;
     // half of expanded keeps the status pane the same width when toggling.
-    internal const float SizeUvXCollapsed = 0.245f;
-    internal const float SizeUvXExpanded = 0.49f;
-    internal const float SizeUvY = 0.28f;
-    internal const float SizeUvYDetails = 0.40f;
+    internal const float SizeUvXCollapsed = 0.2478f;
+    internal const float SizeUvXExpanded = 0.4956f;
+    internal const float SizeUvY = 0.2244f;
+    internal const float SizeUvYCrew = 0.26f;
+    internal const float SizeUvYDetails = 0.32f;
 
     // Runs inside the GEffectsCanvas window during the gauge host scope; pos/size is the canvas rect in pixels.
     internal void DrawCanvasContent(GEffectsCanvas canvas, float2 pos, float2 size)
@@ -124,7 +125,7 @@ internal sealed class GEffectsPlayerUi
                 _crewPanelOpen = !_crewPanelOpen;
                 canvas.SetSizeUv(
                     _crewPanelOpen ? SizeUvXExpanded : SizeUvXCollapsed,
-                    _expanded ? SizeUvYDetails : SizeUvY);
+                    _expanded ? SizeUvYDetails : _crewPanelOpen ? SizeUvYCrew : SizeUvY);
             }
             ImGuiHelper.DrawTooltip(_crewPanelOpen ? "Hide crew"u8 : "Show crew"u8, () => ImGui.IsItemHovered());
 
@@ -205,7 +206,9 @@ internal sealed class GEffectsPlayerUi
             if (ConsoleWidgets.Button("Hide details"))
             {
                 _expanded = false;
-                canvas.SetSizeUv(_crewPanelOpen ? SizeUvXExpanded : SizeUvXCollapsed, SizeUvY);
+                canvas.SetSizeUv(
+                    _crewPanelOpen ? SizeUvXExpanded : SizeUvXCollapsed,
+                    _crewPanelOpen ? SizeUvYCrew : SizeUvY);
             }
         }
         else if (ConsoleWidgets.PrimaryButton("Show details"))

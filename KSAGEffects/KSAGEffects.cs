@@ -202,7 +202,7 @@ namespace KSAGEffects
                 DisplayName = new StringReference { Value = "G EFFECTS" },
                 Anchor = new UvReference(0f, 1f),
                 Pivot = new UvReference(0f, 1f),
-                Offset = new UvReference(0.235f, -0.30f),
+                Offset = new UvReference(0.185f, -0.3243f),
                 Size = new UvReference(GEffectsPlayerUi.SizeUvXCollapsed, GEffectsPlayerUi.SizeUvY),
             };
             canvas.OnDataLoad(_mod);
