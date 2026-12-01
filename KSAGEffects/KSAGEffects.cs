@@ -5,10 +5,13 @@ using HarmonyLib;
 using KSA;
 using KSAGEffects.Logging;
 using KSAGEffects.Shaders;
+using KSAGEffects.Ui;
 using StarMap.API;
+using StarMap.API.Services;
 using System.Collections.Concurrent;
-using System.Reflection;
 using System.Runtime.CompilerServices;
+using Tomlet;
+using Tomlet.Attributes;
 
 namespace KSAGEffects
 {
@@ -16,6 +19,20 @@ namespace KSAGEffects
     [HarmonyPatch]
     public class KSAGEffects
     {
+        private readonly IModMenuService _modMenu;
+        private readonly GEffectsPlayerUi _playerUi = new();
+        private readonly List<Vehicle> _availableVehicles = new();
+        private GEffectsCanvas? _canvas;
+        private Mod? _mod;
+        private readonly GEffectsDebugUi _debugUi = new();
+        private IDisposable? _statusMenuItem;
+        private IDisposable? _diagnosticsMenuItem;
+
+        public KSAGEffects(IModMenuService modMenu)
+        {
+            _modMenu = modMenu;
+        }
+
         public const int GaussianBlurMaxRadius = 20; // Max blurHorizontal radius in pixels
         public static KeyHash GaussianBlurHorizontalHash = KeyHash.Make("GEffectsGaussianBlurShaderHorizontalPostPushConstantsBuffer");
         public static KeyHash GaussianBlurVerticalHash = KeyHash.Make("GEffectsGaussianBlurShaderVerticalPostPushConstantsBuffer");
@@ -24,18 +41,102 @@ namespace KSAGEffects
         public static bool negativeG = false;
 
         // Vehicle IDs must be unique I think
-        public static ConditionalWeakTable<Vehicle, KSAGEffectsLogicInstance> GEffectsInstances => KSAGEffectsLogicInstance.NamedInstances;
-        public static KSAGEffectsLogicInstance GetLogicInstance(Vehicle vehicle) => KSAGEffectsLogicInstance.NamedInstances.GetOrAdd(vehicle, v => new KSAGEffectsLogicInstance(v.Id));
+        public static ConditionalWeakTable<string, KSAGEffectsLogicInstance> GEffectsInstances => KSAGEffectsLogicInstance.NamedInstances;
+        public static KSAGEffectsLogicInstance GetLogicInstance(string kittenId) => KSAGEffectsLogicInstance.NamedInstances.GetOrAdd(kittenId, v => new KSAGEffectsLogicInstance(kittenId));
+        private static readonly ConcurrentDictionary<string, byte> VesselsWithoutVisualEffects = new(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, byte> VesselsWithoutPhysiologicalEffects = new(StringComparer.Ordinal);
+        private static volatile bool _globalVisualEffectsEnabled = true;
+        private static volatile bool _globalPhysiologicalEffectsEnabled = true;
 
-        private static void UpdateLogicInstance(Vehicle vehicle, double deltaTime, double3 g)
+        public static bool GlobalVisualEffectsEnabled
         {
-            // First version uses overall g force as Gz value
-            // Gx and Gy are ignored for now
-            double absoluteG = g.Length();
-            if (negativeG) absoluteG = -absoluteG;
-            KSAGEffectsLogicInstance instance = GetLogicInstance(vehicle);
-            instance.Update(deltaTime, 0, 0, absoluteG);
+            get => _globalVisualEffectsEnabled;
+            set => _globalVisualEffectsEnabled = value;
         }
+
+        public static bool GlobalPhysiologicalEffectsEnabled
+        {
+            get => _globalPhysiologicalEffectsEnabled;
+            set => _globalPhysiologicalEffectsEnabled = value;
+        }
+
+        public static bool IsVesselVisualEffectsEnabled(string vehicleId) =>
+            !VesselsWithoutVisualEffects.ContainsKey(vehicleId);
+
+        public static bool IsVesselPhysiologicalEffectsEnabled(string vehicleId) =>
+            !VesselsWithoutPhysiologicalEffects.ContainsKey(vehicleId);
+
+        public static bool AreVisualEffectsEnabled(string? vehicleId) =>
+            GlobalVisualEffectsEnabled &&
+            (vehicleId == null || IsVesselVisualEffectsEnabled(vehicleId));
+
+        public static bool ArePhysiologicalEffectsEnabled(string? vehicleId) =>
+            GlobalPhysiologicalEffectsEnabled &&
+            (vehicleId == null || IsVesselPhysiologicalEffectsEnabled(vehicleId));
+
+        public static void SetVesselVisualEffectsEnabled(string vehicleId, bool enabled)
+        {
+            if (enabled)
+                VesselsWithoutVisualEffects.TryRemove(vehicleId, out _);
+            else
+                VesselsWithoutVisualEffects.TryAdd(vehicleId, 0);
+        }
+
+        public static void SetVesselPhysiologicalEffectsEnabled(string vehicleId, bool enabled)
+        {
+            if (enabled)
+                VesselsWithoutPhysiologicalEffects.TryRemove(vehicleId, out _);
+            else
+                VesselsWithoutPhysiologicalEffects.TryAdd(vehicleId, 0);
+        }
+
+        public static List<KSAGEffectsLogicInstance> GetVehicleInstances(Vehicle vehicle)
+        {
+            ReadOnlySpan<IVASeat> crewSeats = vehicle.Crew;
+            List<KSAGEffectsLogicInstance> instances = new();
+            for (int i = 0; i < vehicle.Crew.Length; i++)
+            {
+                IVASeat iVASeat = vehicle.Crew[i];
+                if (!(iVASeat.AssignedKittenHash == KeyHash.Zero))
+                {
+                    KittenRosterEntryData? kittenRosterEntryData = Universe.KittenRoster.Find(iVASeat.AssignedKittenHash);
+                    if (kittenRosterEntryData != null && !kittenRosterEntryData.Kia && kittenRosterEntryData.AssignedToVehicle)
+                    {
+                        KSAGEffectsLogicInstance instance = GetLogicInstance(kittenRosterEntryData.Name);
+                        instance.SetVesselId(vehicle.Id);
+                        instances.Add(instance);
+                    }
+                }
+            }
+            return instances;
+        }
+
+        private struct PendingKittenDeath
+        {
+            public Vehicle Vehicle;
+            public IVASeat? Seat;
+            public KittenRosterEntryData Entry;
+        }
+
+        private static readonly List<PendingKittenDeath> _pendingKittenDeaths = new();
+
+        private static void RemoveLogicInstance(string kittenName)
+        {
+            if (GEffectsInstances.TryGetValue(kittenName, out KSAGEffectsLogicInstance? instance))
+            {
+                GEffectsInstances.Remove(kittenName);
+                instance.Dispose();
+            }
+        }
+
+        // Every path that takes a kitten off a vehicle mission (recovery, vehicle
+        // destruction, death, crew reassignment, save-load cleanup) ends in one of
+        // these two roster entry methods, so they are the single cleanup point.
+        [HarmonyPatch(typeof(KittenRosterEntryData), "LeaveVehicle"), HarmonyPostfix]
+        public static void KittenRosterEntry_LeaveVehicle_Postfix(KittenRosterEntryData __instance) => RemoveLogicInstance(__instance.Name);
+
+        [HarmonyPatch(typeof(KittenRosterEntryData), "EndMission"), HarmonyPostfix]
+        public static void KittenRosterEntry_EndMission_Postfix(KittenRosterEntryData __instance) => RemoveLogicInstance(__instance.Name);
 
         [StarMapImmediateLoad]
         public void Init(Mod definingMod)
@@ -45,6 +146,104 @@ namespace KSAGEffects
             harmony.PatchAll();
             new LogicLogging();
             GEffectsLogic.LogicSettings.DebugMode = false;
+            _mod = definingMod;
+            _statusMenuItem = _modMenu.AddModMenuItem("G Effects status", OpenStatusCanvas);
+            if (ReadDebugFlag())
+                _diagnosticsMenuItem = _modMenu.AddModMenuItem("G Effects diagnostics", () => _debugUi.IsOpen = true);
+        }
+
+        [StarMapUnload]
+        public void Unload()
+        {
+            _statusMenuItem?.Dispose();
+            _diagnosticsMenuItem?.Dispose();
+            // The canvas cannot be unregistered, so only hide it.
+            _canvas?.SetEnabled(false);
+            _canvas = null;
+        }
+
+        private void OpenStatusCanvas()
+        {
+            EnsureCanvas();
+            if (_canvas != null && !_canvas.Enabled)
+            {
+                _canvas.SetEnabled(true);
+                _canvas.MarkDirty();
+            }
+            _playerUi.OpenExpanded();
+        }
+
+        // Registers the status panel as a HUD gauge canvas so the layout system owns its
+        // position, size, and enabled state. Deferred until the gauge renderer exists.
+        private void EnsureCanvas()
+        {
+            if (_canvas != null || _mod == null)
+            {
+                return;
+            }
+            const string canvasId = "KSAGEffects";
+            foreach (GaugeCanvas existing in GaugeCanvas.AllCanvases)
+            {
+                if (existing is GEffectsCanvas ours && ours.Id == canvasId)
+                {
+                    ours.SetUi(_playerUi);
+                    _canvas = ours;
+                    return;
+                }
+            }
+            RendererContext context = Program.GetGaugeContext();
+            if (context == null)
+            {
+                return;
+            }
+            var canvas = new GEffectsCanvas(_playerUi)
+            {
+                Id = canvasId,
+                DisplayName = new StringReference { Value = "G EFFECTS" },
+                Anchor = new UvReference(0f, 1f),
+                Pivot = new UvReference(0f, 1f),
+                Offset = new UvReference(0.185f, -0.3243f),
+                Size = new UvReference(GEffectsPlayerUi.SizeUvXCollapsed, GEffectsPlayerUi.SizeUvY),
+            };
+            canvas.OnDataLoad(_mod);
+            if (!ModLibrary.Register(canvas))
+            {
+                return;
+            }
+            canvas.PrepareCanvas(context);
+            _canvas = canvas;
+        }
+
+        private static bool ReadDebugFlag()
+        {
+            try
+            {
+                LocalManifest manifest = TomletMain.To<LocalManifest>(File.ReadAllText(ModLibrary.LocalManifestPath));
+                return manifest.Mods.FirstOrDefault(mod => mod.Id == "KSAGEffects" && mod.Enabled)?.Debug ?? false;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private sealed class LocalManifest
+        {
+            [TomlDoNotInlineObject]
+            [TomlField("mods")]
+            public List<LocalModEntry> Mods = [];
+        }
+
+        private sealed class LocalModEntry
+        {
+            [TomlField("id")]
+            public string Id = "";
+
+            [TomlField("enabled")]
+            public bool Enabled = true;
+
+            [TomlField("debug")]
+            public bool Debug = false;
         }
 
         // Vehicles that were not in the FullPhysics or SingleSurfaceMotion updates are (probably) in free fall in space
@@ -64,25 +263,159 @@ namespace KSAGEffects
 
         // Vehicle.UpdateFromTaskResults updates the vehicle's state but is lacking the delta time
 
-        [HarmonyPatch(typeof(PhysicsBubble), "ApplyResultsToVehicles"), HarmonyPostfix]
-        public static void VehicleUpdateTask_ApplyResultsToVehicles_Postfix(PhysicsBubble __instance)
+        private static readonly AccessTools.FieldRef<PhysicsBubble, List<VehicleUpdateState>> VehicleStatesRef =
+            AccessTools.FieldRefAccess<PhysicsBubble, List<VehicleUpdateState>>("_vehicleStates");
+        // _overrideIsControllable is a static debug flag shared by all vehicles.
+        private static readonly AccessTools.FieldRef<bool> OverrideIsControllableRef =
+            AccessTools.StaticFieldRefAccess<bool>(AccessTools.Field(typeof(Vehicle), "_overrideIsControllable"));
+        private static readonly List<KSAGEffectsLogicInstance> _touchedInstances = new(capacity: 64);
+        private static bool _probeCoreAlertActive;
+        private const float ProbeCoreHintScale = 0.25f;
+        private const double ProbeCoreActivationConsciousnessThreshold = 0.5;
+#if DEBUG
+        private static int _virtualInstanceCount;
+        private static string? _virtualSyncedId;
+        private static int _virtualSyncedCount = -1;
+        private static readonly List<string> _virtualKeyPool = new();
+
+        private static void SyncVirtualInstances()
         {
-            // Since this is a postfix the vehicle states have already been updated
+            string? id = Program.ControlledVehicle?.Id;
+            if (id == _virtualSyncedId && _virtualInstanceCount == _virtualSyncedCount) return;
+            if (id != _virtualSyncedId) _virtualKeyPool.Clear();
+            _virtualSyncedId = id;
+            _virtualSyncedCount = _virtualInstanceCount;
+            if (id == null) return;
+            while (_virtualKeyPool.Count < _virtualInstanceCount)
+                _virtualKeyPool.Add($"{id}_gInstance_{_virtualKeyPool.Count}");
+        }
+#endif
 
-            List<VehicleUpdateState> vehicleStates = typeof(PhysicsBubble)?.GetField("_vehicleStates", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(__instance) as List<VehicleUpdateState> ?? [];
-            if (vehicleStates == null || vehicleStates.Count == 0) return;
+        [HarmonyPatch(typeof(VehicleUpdateTask), "ApplyResultsToMainThread"), HarmonyPostfix]
+        public static void VehicleUpdateTask_ApplyResultsToMainThread_Postfix(VehicleUpdateTask __instance)
+        {
+            ReadOnlySpan<PhysicsBubble> bubbles = __instance.SyncWindowBubbles;
+            _touchedInstances.Clear();
+            _pendingKittenDeaths.Clear();
+#if DEBUG
+            SyncVirtualInstances();
+#endif
 
-            double dt = __instance.SimStep.DeltaTime;
-            if (dt <= 0) return;
-            // Gets unreliable over 120x time warp
-            // It's assumed that at such high time warps no active maneuvers are happening
-            // Update paused vehicles need to be implemented to fix the high time warp issue
+            foreach (PhysicsBubble bubble in bubbles)
+            {
+                if (!bubble.IsResultsReady) continue;
+                double dt = bubble.SimStep.DeltaTime;
+                if (dt <= 0) continue;
 
-            List<Vehicle> vehicles = vehicleStates.Select(vs => vs.ReadOnlyVehicle).ToList();
-            vehicles.Where(v => v.BubbleLeader == v).ToList().ForEach(v => vehicles.AddRange(v.NearbyVehicles));
-            vehicles = vehicles.Distinct().ToList();
+                foreach (VehicleUpdateState vehicleState in VehicleStatesRef(bubble))
+                {
+                    Vehicle vehicle = vehicleState.ReadOnlyVehicle;
+                    if (vehicle == null) continue;
 
-            vehicles.ForEach(v => UpdateLogicInstance(v, dt, v.AccelerationBody / StandardGravity));
+                    double3 g = vehicle.AccelerationBody / StandardGravity;
+
+                    if (vehicle is KittenEva)
+                    {
+                        KSAGEffectsLogicInstance instance = GetLogicInstance(vehicle.Id);
+                        instance.AddPendingInput(dt, g.X, g.Y, g.Z, vehicle.Id, smoothInputs: true);
+                        _touchedInstances.Add(instance);
+                        if (instance.PhysiologyEnabled && instance.IsDead)
+                        {
+                            KittenRosterEntryData? entry = Universe.KittenRoster.Find(vehicle.Id);
+                            if (entry != null)
+                            {
+                                _pendingKittenDeaths.Add(new PendingKittenDeath { Vehicle = vehicle, Entry = entry });
+                            }
+                        }
+                    }
+                    else for (int i = 0; i < vehicle.Crew.Length; i++)
+                    {
+                        IVASeat iVASeat = vehicle.Crew[i];
+                        if (!(iVASeat.AssignedKittenHash == KeyHash.Zero))
+                        {
+                            KittenRosterEntryData? kittenRosterEntryData = Universe.KittenRoster.Find(iVASeat.AssignedKittenHash);
+                            if (kittenRosterEntryData != null && !kittenRosterEntryData.Kia && kittenRosterEntryData.AssignedToVehicle)
+                            {
+                                // Seat axes are authored in the part's assembly frame.
+                                // Transform directions into the vehicle/body frame.
+                                double3 forward = double3.Normalize(
+                                    iVASeat.ForwardAxisAsmb.Transform(iVASeat.Parent.Asmb2VehicleAsmb));
+
+                                double3 up = double3.Normalize(
+                                    iVASeat.UpAxisAsmb.Transform(iVASeat.Parent.Asmb2VehicleAsmb));
+
+                                // Match KSA's seat-axis construction.
+                                double3 right = double3.Normalize(double3.Cross(-up, forward));
+                                up = -double3.Cross(forward, right);
+
+                                double gx = double3.Dot(g, forward);
+                                double gy = double3.Dot(g, right);
+                                double gz = double3.Dot(g, -up); // feetward is opposite seat-up
+                                KSAGEffectsLogicInstance instance = GetLogicInstance(kittenRosterEntryData.Name);
+                                instance.AddPendingInput(dt, gx, gy, gz, vehicle.Id);
+                                _touchedInstances.Add(instance);
+                                if (instance.PhysiologyEnabled && instance.IsDead)
+                                {
+                                    _pendingKittenDeaths.Add(new PendingKittenDeath { Vehicle = vehicle, Seat = iVASeat, Entry = kittenRosterEntryData });
+                                }
+                            }
+                        }
+                    }
+#if DEBUG
+                    if (_virtualInstanceCount > 0 && vehicle.Id == _virtualSyncedId)
+                    {
+                        for (int i = 0; i < _virtualInstanceCount; i++)
+                        {
+                            KSAGEffectsLogicInstance instance = GetLogicInstance(_virtualKeyPool[i]);
+                            instance.AddPendingInput(dt, g.X, g.Y, g.Z, vehicle.Id);
+                            _touchedInstances.Add(instance);
+                        }
+                    }
+#endif
+                }
+            }
+
+            ApplyPendingKittenDeaths();
+            GEffectsScheduler.Dispatch(_touchedInstances);
+
+            //List<Vehicle> vehicles = vehicleStates.Select(vs => vs.ReadOnlyVehicle).ToList();
+            //vehicles.Where(v => v.BubbleLeader == v).ToList().ForEach(v => vehicles.AddRange(v.NearbyVehicles));
+            //vehicles = vehicles.Distinct().ToList();
+
+            //vehicles.ForEach(v => UpdateLogicInstance(v, dt, v.AccelerationBody / StandardGravity));
+        }
+
+        private static void ApplyPendingKittenDeaths()
+        {
+            foreach (PendingKittenDeath death in _pendingKittenDeaths)
+            {
+                if (death.Entry.Kia) continue;
+                death.Entry.Kill(death.Vehicle.HasLaunched, KittenDeathCause.ExcessiveGForce);
+                if (death.Seat != null)
+                {
+                    death.Seat.AssignedKittenHash = KeyHash.Zero;
+                    TimedAlert.CreateWarning(death.Entry.Name + " died: excessive G-force!", 10.0);
+                }
+                else
+                {
+                    TimedAlert.CreateWarning(death.Entry.Name + " died on EVA: excessive G-force!", 10.0);
+                    Universe.DestroyVehicle(death.Vehicle, CrewDisposition.Kill, KittenDeathCause.ExcessiveGForce);
+                }
+            }
+            _pendingKittenDeaths.Clear();
+        }
+
+        // The physiological model already kills kittens at their G-tolerance, so
+        // the stock structural G-load check is redundant for EVA kittens. The
+        // frame's peak G-load is the only input to that check; zeroing it for
+        // KittenEva states leaves kitten impact and dynamic-pressure destruction intact.
+        [HarmonyPatch(typeof(PhysicsBubble), "DetectStructuralFailure"), HarmonyPrefix]
+        public static void PhysicsBubble_DetectStructuralFailure_Prefix(VehicleUpdateState vehicleState)
+        {
+            if (vehicleState.IsKitten)
+            {
+                vehicleState.PeakGLoad = 0;
+            }
         }
 
 
@@ -149,248 +482,256 @@ namespace KSAGEffects
             }
         }
 
-        [HarmonyPatch(typeof(Vehicle), "OnKey"), HarmonyPrefix]
-        public static bool Vehicle_OnKey_Prefix(Vehicle __instance)
+        private enum CrewGState
         {
-            KSAGEffectsLogicInstance logicInstance = GetLogicInstance(__instance);
+            NoCrew,
+            Able,
+            AllUnconscious
+        }
 
-            return !logicInstance.Enabled || logicInstance.ConsciousnessLevel >= 0.05f;
+        private static bool AreAllCrewBelowConsciousnessThreshold(Vehicle vehicle)
+        {
+            bool anyCrew = false;
+            ReadOnlySpan<IVASeat> crew = vehicle.Crew;
+            for (int i = 0; i < crew.Length; i++)
+            {
+                IVASeat seat = crew[i];
+                if (seat.AssignedKittenHash == KeyHash.Zero) continue;
+                KittenRosterEntryData? entry = Universe.KittenRoster.Find(seat.AssignedKittenHash);
+                if (entry == null || entry.Kia || !entry.AssignedToVehicle) continue;
+
+                anyCrew = true;
+                if (!GEffectsInstances.TryGetValue(entry.Name, out KSAGEffectsLogicInstance? instance) ||
+                    !instance.Enabled ||
+                    !ArePhysiologicalEffectsEnabled(vehicle.Id) ||
+                    instance.ConsciousnessLevel >= ProbeCoreActivationConsciousnessThreshold)
+                {
+                    return false;
+                }
+            }
+            return anyCrew;
+        }
+
+        private static void EnableAutoProbeCore(Vehicle vehicle, ref ProbeCorePower probe)
+        {
+            if (probe == ProbeCorePower.Powered) return;
+
+            PartTree parts = vehicle.Parts;
+            parts.EnsureHabitatZones();
+            Span<Control> controls = parts.Modules.Get<Control>();
+            for (int i = 0; i < controls.Length; i++)
+            {
+                Control control = controls[i];
+                if (HabitatZone.FindZone(parts, control.Parent) != null) continue;
+
+                Span<PowerConsumer> consumers = control.Parent.Modules.Get<PowerConsumer>();
+                for (int j = 0; j < consumers.Length; j++)
+                {
+                    PowerConsumer consumer = consumers[j];
+                    if (!consumer.PowerSwitch) continue;
+                    if (consumer.Mode == PowerSwitchMode.Auto &&
+                        consumer.Hold == PowerHold.AutoStandby)
+                    {
+                        consumer.Hold = PowerHold.None;
+                        if (!consumer.HasPower(parts))
+                        {
+                            consumer.Hold = PowerHold.AutoStandby;
+                            if ((byte)probe < (byte)ProbeCorePower.Unpowered)
+                                probe = ProbeCorePower.Unpowered;
+                            break;
+                        }
+
+                        probe = ProbeCorePower.Powered;
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Returns Able as soon as one living crew member can still fly
+        // (conscious, effects disabled, or without a G-effects instance).
+        private static CrewGState EvaluateCrewGState(Vehicle vehicle)
+        {
+            bool anyCrew = false;
+            ReadOnlySpan<IVASeat> crew = vehicle.Crew;
+            for (int i = 0; i < crew.Length; i++)
+            {
+                IVASeat seat = crew[i];
+                if (seat.AssignedKittenHash == KeyHash.Zero) continue;
+                KittenRosterEntryData? entry = Universe.KittenRoster.Find(seat.AssignedKittenHash);
+                if (entry == null || entry.Kia || !entry.AssignedToVehicle) continue;
+
+                anyCrew = true;
+                if (!GEffectsInstances.TryGetValue(entry.Name, out KSAGEffectsLogicInstance? instance) ||
+                    !instance.Enabled ||
+                    !ArePhysiologicalEffectsEnabled(vehicle.Id) ||
+                    !instance.IsUnconscious)
+                {
+                    return CrewGState.Able;
+                }
+            }
+            return anyCrew ? CrewGState.AllUnconscious : CrewGState.NoCrew;
+        }
+
+        // Once every living crew member is below the probe activation threshold,
+        // release an Auto probe core from standby while leaving its mode unchanged.
+        // Vehicle.ScanControls/ComputeControl resolves command-pod crew through
+        // CommandPodCrew and probe cores through ProbeCorePower.
+        // This plugs into the game's ControlsLockout path (OnKey rejection,
+        // flight computer gating, "out of control" alert).
+        [HarmonyPatch(typeof(Vehicle), "ScanControls"), HarmonyPostfix]
+        public static void Vehicle_ScanControls_Postfix(
+            Vehicle __instance,
+            ref CommandPodCrew pod,
+            ref ProbeCorePower __result)
+        {
+            if (OverrideIsControllableRef() ||
+                !AreAllCrewBelowConsciousnessThreshold(__instance))
+                return;
+
+            if (pod == CommandPodCrew.Able)
+                pod = CommandPodCrew.Incapacitated;
+            EnableAutoProbeCore(__instance, ref __result);
         }
 
         public static double StandardGravity => KSA.Constants.STANDARD_GRAVITY;
-        public static float vignetteShape = 2.0f; // 1.0 is circular, higher streches it into an oval
+        public static float vignetteShape = 2.0f; // 1.0 is circular, higher stretches it into an oval
         public static float screenSizeAdjustment = 1.0f; // Screen ratio adjustment for the vignette effect, includes vignetteShape
         public static float edgeDistance = 1.0f;
 
-        private bool showDebugWindow = true;
         [StarMapAfterGui]
         public unsafe void AfterGui(double dt)
         {
-            if (!showDebugWindow) return;
+            EnsureCanvas();
+            Vehicle? activeVehicle = Program.ControlledVehicle;
+            CrewGState crewGState = activeVehicle == null ? CrewGState.NoCrew : EvaluateCrewGState(activeVehicle);
+            bool crewBelowProbeThreshold = activeVehicle != null &&
+                AreAllCrewBelowConsciousnessThreshold(activeVehicle);
+            bool probeCoreMode = crewBelowProbeThreshold &&
+                !OverrideIsControllableRef() &&
+                activeVehicle!.IsControllable;
+            if (probeCoreMode && activeVehicle != null)
+            {
+                if (!_probeCoreAlertActive)
+                {
+                    TimedAlert.CreateWarning(activeVehicle.Id + ": crew consciousness below 0.5, probe core engaged", 10.0);
+                }
+            }
+            _probeCoreAlertActive = probeCoreMode;
 
             if (GEffectBuffer.LookupSpan != null)
             {
+                Span<GEffectBuffer> data = GEffectBuffer.LookupSpan(GEffectBufferHash);
                 float2 screenSize = new(Program.MainViewport.Size.X, Program.MainViewport.Size.Y);
-
-                Span<GEffectBuffer> data = GEffectBuffer.LookupSpan(KeyHash.Make("GEffectBuffer"));
                 data[0].ScreenSizeAdjustment = vignetteShape * screenSize.Y / screenSize.X;
                 data[0].TunnelVisionColor = new float4(0.0f, 0.0f, 0.0f, 1.0f);
                 data[0].RedoutColor = new float4(1.0f, 0.0f, 0.0f, 1.0f);
                 data[0].LoCColor = new float4(0.0f, 0.0f, 0.0f, 1.0f);
+                Renderer renderer = Program.GetRenderer();
+                data[0].FilmGrainData.X = renderer.Extent.Width;
+                data[0].FilmGrainData.Y = renderer.Extent.Height;
+                data[0].FilmGrainData.Z = 2.0f;
+                data[0].FilmGrainData.W += (float)dt;
             }
 
-            ImGui.SetNextWindowPos(
-                new float2(100.0f, 100.0f),
-                ImGuiCond.FirstUseEver
-            );
-
-            // Patch Vehicle.dispose instead
-            // Remove GEffectsLogic internal dictionary. No internal instances should be kept, offload the entire lifecycle management to the user
-            foreach (var item in GEffectsInstances)
+#if DEBUG
+            SyncVirtualInstances();
+#endif
+            List<KSAGEffectsLogicInstance> crewInstances = activeVehicle == null
+                ? []
+                : GetVehicleInstances(activeVehicle);
+            if (activeVehicle is KittenEva)
             {
-                if (item.Key.IsDisposed) GEffectsInstances.Remove(item.Key);
+                KSAGEffectsLogicInstance evaInstance = GetLogicInstance(activeVehicle.Id);
+                evaInstance.SetVesselId(activeVehicle.Id);
+                crewInstances.Add(evaInstance);
             }
+            KSAGEffectsLogicInstance? instance = crewInstances.Count == 0 ? null
+                : probeCoreMode || crewGState == CrewGState.AllUnconscious
+                    ? crewInstances.MinBy(item => item.ConsciousnessLevel)
+                    : crewInstances.MaxBy(item => item.ConsciousnessLevel);
 
-            // Create a debug window for showing g forces and calculated effect parameters
-            if (ImGui.Begin("G Effects debug window", ref showDebugWindow, ImGuiWindowFlags.NoSavedSettings))
+            UpdateBlur(instance, probeCoreMode, activeVehicle?.Id);
+            UpdateVisualEffects(instance, probeCoreMode, activeVehicle?.Id);
+
+            string crewStatus = activeVehicle switch
             {
-                Dictionary<Vehicle, KSAGEffectsLogicInstance> instances = new(GEffectsInstances);
+                null => "No controlled vessel; current G-force status is unavailable.",
+                KittenEva => "EVA crew member; showing their current G-force response.",
+                _ when probeCoreMode => "Crew consciousness is below 0.5; the probe core is controlling the vessel.",
+                _ when crewBelowProbeThreshold && activeVehicle?.IsControllable != true => "Crew consciousness is below 0.5; vessel control is unavailable.",
+                _ when crewGState == CrewGState.NoCrew => "No living crew are assigned; crew G-effects cannot be assessed.",
+                _ when crewGState == CrewGState.AllUnconscious => "All assigned crew are G-unconscious; vessel control is unavailable.",
+                _ => "Vessel control is available; at least one crew member can still fly."
+            };
+            _availableVehicles.Clear();
+            if (Universe.CurrentSystem is { } currentSystem)
+                foreach (Vehicle vehicle in currentSystem.All.OfType<Vehicle>())
+                    _availableVehicles.Add(vehicle);
+            if (activeVehicle != null && _availableVehicles.All(vehicle => vehicle.Id != activeVehicle.Id))
+                _availableVehicles.Add(activeVehicle);
+            _availableVehicles.Sort((left, right) => StringComparer.Ordinal.Compare(left.Id, right.Id));
+            _playerUi.Draw(instance, crewStatus, crewInstances, _availableVehicles, activeVehicle);
+            _debugUi.Draw();
+        }
 
-                Vehicle? activeVehicle = Program.ControlledVehicle;
-                if (activeVehicle != null)
-                {
-                    instances.Remove(activeVehicle);
-                    KSAGEffectsLogicInstance instance = GetLogicInstance(activeVehicle);
-
-                    //if (instance.ConsciousnessLevel < 0.01f)
-                    //{
-                    //    Vehicle.ControlsLockout
-                    //}
-
-                    ImGui.Text($"Effect parameters for vehicle {activeVehicle.Id}:");
-                    ImGui.Text($"Gz: {instance.LastGz:f4}");
-                    ImGui.Text($"Consciousness level: {instance.ConsciousnessLevel:f4}");
-                    ImGui.Text($"Grayscale level: {instance.VisualGrayscaleLevel:f4}");
-                    ImGui.Text($"Tunnel vision level: {instance.VisualTunnelVisionLevel:f4}");
-                    ImGui.Text($"Redout level: {instance.VisualRedoutLevel:f4}");
-                    ImGui.Text($"Film grain level: {instance.VisualFilmGrainLevel:f4}");
-                    ImGui.Text($"Blur level: {instance.VisualBlurLevel:f4}");
-                    ImGui.Text($"Consciousness level: {instance.VisualLoCLevel:f4}");
-
-                    if (instance.Enabled && ImGui.Button("Disable")) instance.Enabled = false;
-                    else if (!instance.Enabled && ImGui.Button("Enable")) instance.Enabled = true;
-                    if (ImGui.Button("Reset")) instance.Reset();
-                    if (ImGui.Button($"Negative G: {negativeG}")) negativeG = !negativeG;
-
-                    // Very Important TODO: Fix completly black screen when instance is disabled
-                    if (GEffectsBlurPushConstantsBuffer.LookupSpan != null)
-                    {
-                        Span<GEffectsBlurPushConstantsBuffer> dataHorizontal = GEffectsBlurPushConstantsBuffer.LookupSpan(GaussianBlurHorizontalHash);
-                        ref GEffectsBlurPushConstantsBuffer blurHorizontal = ref dataHorizontal[0];
-                        Span<GEffectsBlurPushConstantsBuffer> dataVertical = GEffectsBlurPushConstantsBuffer.LookupSpan(GaussianBlurVerticalHash);
-                        ref GEffectsBlurPushConstantsBuffer blurVertical = ref dataVertical[0];
-
-                        Span<double> weights = stackalloc double[GaussianBlurMaxRadius + 1];
-
-                        // Max blurHorizontal radius = 20 px
-                        float radius = instance.Enabled ? GaussianBlurMaxRadius * (float)instance.VisualBlurLevel : 0.0f;
-
-                        CalculateGaussianWeights(radius, weights, out int shaderRadius);
-                        blurHorizontal.Radius = shaderRadius;
-                        blurVertical.Radius = shaderRadius;
-
-                        fixed (float* destination = blurHorizontal.Weights)
-                        {
-                            for (int i = 0; i <= GaussianBlurMaxRadius; i++)
-                            {
-                                destination[i] = (float)weights[i];
-                            }
-                        }
-                        fixed (float* destination = blurVertical.Weights)
-                        {
-                            for (int i = 0; i <= GaussianBlurMaxRadius; i++)
-                            {
-                                destination[i] = (float)weights[i];
-                            }
-                        }
-                    }
-
-                    if (GEffectBuffer.LookupSpan != null)
-                    {
-                        //float value = 1.0f - (activeVehicle.GetManualThrottle() - 0.01f) * 1.0101f;
-                        Span<GEffectBuffer> data = GEffectBuffer.LookupSpan(GEffectBufferHash);
-
-                        Renderer renderer = Program.GetRenderer();
-                        data[0].FilmGrainData.X = renderer.Extent.Width;
-                        data[0].FilmGrainData.Y = renderer.Extent.Height;
-                        data[0].FilmGrainData.Z = 2.0f; // film grain scale
-                        data[0].FilmGrainData.W += (float)dt;
-
-                        if (instance.Enabled)
-                        {
-                            data[0].GrayScaleLevel = (float)instance.VisualGrayscaleLevel;
-                            data[0].TunnelVisionLevel = (float)instance.VisualTunnelVisionLevel;
-                            data[0].RedoutLevel = (float)instance.VisualRedoutLevel;
-                            data[0].FilmGrainLevel = (float)instance.VisualFilmGrainLevel;
-                            data[0].LoCLevel = (float)instance.VisualLoCLevel;
-                        }
-                        else
-                        {
-                            data[0].GrayScaleLevel = 0.0f;
-                            data[0].TunnelVisionLevel = 0.0f;
-                            data[0].RedoutLevel = 0.0f;
-                            data[0].FilmGrainLevel = 0.0f;
-                            data[0].LoCLevel = 0.0f;
-                        }
-                    }
-                }
-                else
-                {
-                    if (GEffectsBlurPushConstantsBuffer.LookupSpan != null)
-                    {
-                        Span<GEffectsBlurPushConstantsBuffer> dataHorizontal = GEffectsBlurPushConstantsBuffer.LookupSpan(GaussianBlurHorizontalHash);
-                        ref GEffectsBlurPushConstantsBuffer blurHorizontal = ref dataHorizontal[0];
-                        Span<GEffectsBlurPushConstantsBuffer> dataVertical = GEffectsBlurPushConstantsBuffer.LookupSpan(GaussianBlurVerticalHash);
-                        ref GEffectsBlurPushConstantsBuffer blurVertical = ref dataVertical[0];
-
-                        Span<double> weights = stackalloc double[GaussianBlurMaxRadius + 1];
-
-                        CalculateGaussianWeights(0.0, weights, out int shaderRadius);
-                        blurHorizontal.Radius = shaderRadius;
-                        blurVertical.Radius = shaderRadius;
-
-                        fixed (float* destination = blurHorizontal.Weights)
-                        {
-                            for (int i = 0; i <= GaussianBlurMaxRadius; i++)
-                            {
-                                destination[i] = (float)weights[i];
-                            }
-                        }
-                        fixed (float* destination = blurVertical.Weights)
-                        {
-                            for (int i = 0; i <= GaussianBlurMaxRadius; i++)
-                            {
-                                destination[i] = (float)weights[i];
-                            }
-                        }
-                    }
-
-                    if (GEffectBuffer.LookupSpan != null)
-                    {
-                        Span<GEffectBuffer> data = GEffectBuffer.LookupSpan(GEffectBufferHash);
-                        data[0].GrayScaleLevel = 0.0f;
-                        data[0].TunnelVisionLevel = 0.0f;
-                        data[0].RedoutLevel = 0.0f;
-                        data[0].FilmGrainLevel = 0.0f;
-                        data[0].LoCLevel = 0.0f;
-                    }
-                }
-
-                ImGui.BeginTable("GEffectsInstancesTable", 11, ImGuiTableFlags.Borders | ImGuiTableFlags.Resizable);
-                ImGui.TableSetupColumn("Vehicle ID", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 150f);
-                ImGui.TableSetupColumn("Gz", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Consciousness", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Grayscale", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Tunnel Vision", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Redout", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Film Grain", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Blur", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Visual LoC", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Enabled", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, initWidthOrWeight: 100f);
-                ImGui.TableHeadersRow();
-
-                foreach (KeyValuePair<Vehicle, KSAGEffectsLogicInstance> item in instances)
-                {
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-                    ImGui.Text(item.Key.Id);
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_Gz");
-                    ImGui.Text($"{item.Value.LastGz:f4}");
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_Consciousness");
-                    ImGui.Text($"{item.Value.ConsciousnessLevel:f4}");
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_Grayscale");
-                    ImGui.Text($"{item.Value.VisualGrayscaleLevel:f4}");
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_TunnelVision");
-                    ImGui.Text($"{item.Value.VisualTunnelVisionLevel:f4}");
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_Redout");
-                    ImGui.Text($"{item.Value.VisualRedoutLevel:f4}");
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_FilmGrain");
-                    ImGui.Text($"{item.Value.VisualFilmGrainLevel:f4}");
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_Blur");
-                    ImGui.Text($"{item.Value.VisualBlurLevel:f4}");
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_VisualLoC");
-                    ImGui.Text($"{item.Value.VisualLoCLevel:f4}");
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_Enabled");
-                    if (item.Value.Enabled && ImGui.Button("Disable")) item.Value.Enabled = false;
-                    else if (!item.Value.Enabled && ImGui.Button("Enable")) item.Value.Enabled = true;
-                    ImGui.PopID();
-                    ImGui.TableNextColumn();
-                    ImGui.PushID($"{item.Key}_Reset");
-                    if (ImGui.Button("Reset")) item.Value.Reset();
-                    ImGui.PopID();
-                }
-
-                ImGui.EndTable();
+        private static unsafe void UpdateBlur(KSAGEffectsLogicInstance? instance, bool probeCoreMode, string? vehicleId)
+        {
+            if (GEffectsBlurPushConstantsBuffer.LookupSpan == null) return;
+            Span<GEffectsBlurPushConstantsBuffer> dataHorizontal = GEffectsBlurPushConstantsBuffer.LookupSpan(GaussianBlurHorizontalHash);
+            ref GEffectsBlurPushConstantsBuffer blurHorizontal = ref dataHorizontal[0];
+            Span<GEffectsBlurPushConstantsBuffer> dataVertical = GEffectsBlurPushConstantsBuffer.LookupSpan(GaussianBlurVerticalHash);
+            ref GEffectsBlurPushConstantsBuffer blurVertical = ref dataVertical[0];
+            Span<double> weights = stackalloc double[GaussianBlurMaxRadius + 1];
+            float radius = instance is { VisualEffectsEnabled: true } &&
+                AreVisualEffectsEnabled(vehicleId) && !probeCoreMode
+                ? GaussianBlurMaxRadius * (float)instance.VisualBlurLevel
+                : 0.0f;
+            CalculateGaussianWeights(radius, weights, out int shaderRadius);
+            blurHorizontal.Radius = shaderRadius;
+            blurVertical.Radius = shaderRadius;
+            fixed (float* destination = blurHorizontal.Weights)
+            {
+                for (int i = 0; i <= GaussianBlurMaxRadius; i++)
+                    destination[i] = (float)weights[i];
             }
-            ImGui.End();
+            fixed (float* destination = blurVertical.Weights)
+            {
+                for (int i = 0; i <= GaussianBlurMaxRadius; i++)
+                    destination[i] = (float)weights[i];
+            }
+        }
+
+        private static void UpdateVisualEffects(KSAGEffectsLogicInstance? instance, bool probeCoreMode, string? vehicleId)
+        {
+            if (GEffectBuffer.LookupSpan == null) return;
+            Span<GEffectBuffer> data = GEffectBuffer.LookupSpan(GEffectBufferHash);
+            if (instance is not { VisualEffectsEnabled: true } || !AreVisualEffectsEnabled(vehicleId))
+            {
+                data[0].GrayScaleLevel = 0.0f;
+                data[0].TunnelVisionLevel = 0.0f;
+                data[0].RedoutLevel = 0.0f;
+                data[0].FilmGrainLevel = 0.0f;
+                data[0].LoCLevel = 0.0f;
+                return;
+            }
+
+            if (probeCoreMode)
+            {
+                data[0].GrayScaleLevel = (float)(instance.VisualGrayscaleLevel * ProbeCoreHintScale);
+                data[0].TunnelVisionLevel = (float)(instance.VisualTunnelVisionLevel * ProbeCoreHintScale);
+                data[0].RedoutLevel = (float)(instance.VisualRedoutLevel * ProbeCoreHintScale);
+                data[0].FilmGrainLevel = (float)(instance.VisualFilmGrainLevel * ProbeCoreHintScale);
+                data[0].LoCLevel = (float)(instance.VisualLoCLevel * ProbeCoreHintScale);
+                return;
+            }
+
+            data[0].GrayScaleLevel = (float)instance.VisualGrayscaleLevel;
+            data[0].TunnelVisionLevel = (float)instance.VisualTunnelVisionLevel;
+            data[0].RedoutLevel = (float)instance.VisualRedoutLevel;
+            data[0].FilmGrainLevel = (float)instance.VisualFilmGrainLevel;
+            data[0].LoCLevel = (float)instance.VisualLoCLevel;
         }
     }
 }
