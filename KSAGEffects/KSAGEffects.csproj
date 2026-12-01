@@ -5,8 +5,8 @@
 		<ModName>KSAGEffects</ModName>
 		<Configurations>Debug;Release;PerfDebug</Configurations>
 
-		<VersionPrefix>0.3.3</VersionPrefix>
-		<AssemblyVersion>0.3.0.0</AssemblyVersion>
+		<VersionPrefix>1.0.0</VersionPrefix>
+		<AssemblyVersion>1.0.0.0</AssemblyVersion>
 
 		<Company>AMPW</Company>
 		<Authors>AMPW</Authors>
